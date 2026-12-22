@@ -22,14 +22,15 @@ def github_pocs(cve_id: str, fetch=http_get) -> list[str]:
 
 
 def find_pocs(cves: list[dict], fetch=http_get) -> dict[str, list[str]]:
-    """{CVE ID: [PoC 링크]}. 조회에 실패한 CVE 는 NVD Exploit 태그만으로 판단한다."""
+    """{CVE ID: [PoC 링크]}. 조회에 실패하면 NVD Exploit 태그로 판단하고, 그것도 없으면 결과에서 뺀다(없음과 모름을 구분)."""
     def work(cve):
         links = [r["url"] for r in cve.get("references", []) if "Exploit" in r.get("tags", [])][:MAX_LINKS]
         try:
             links = github_pocs(cve["id"], fetch) + links
         except Exception:
-            pass
+            if not links:
+                return None
         return cve["id"], list(dict.fromkeys(links))[:MAX_LINKS]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(pool.map(work, cves))
+        return dict(filter(None, pool.map(work, cves)))
