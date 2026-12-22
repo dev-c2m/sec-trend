@@ -130,13 +130,15 @@ def test_collect_filters_window_and_marks_seen(tmp_path, monkeypatch):
     monkeypatch.setattr(collect_news, "fetch_all", fake_fetch_all)
     monkeypatch.setattr(collect_news, "SEEN_PATH", tmp_path / "seen.json")
 
-    first = collect_news.collect(timedelta(hours=24), "2026-10-31")
+    # 날짜를 고정하면 30일(SEEN_KEEP_DAYS) 뒤에 기록이 정리되어 테스트가 깨진다
+    today = now.strftime("%Y-%m-%d")
+    first = collect_news.collect(timedelta(hours=24), today)
     assert [i["title"] for i in first["items"]] == ["fresh story"]
     assert first["items"][0]["new"] is True
 
     # 같은 날 다시 돌려도(스케줄러 + 수동 실행) 새 기사로 남는다
-    again = collect_news.collect(timedelta(hours=24), "2026-10-31")
+    again = collect_news.collect(timedelta(hours=24), today)
     assert again["items"][0]["new"] is True
 
-    next_day = collect_news.collect(timedelta(hours=24), "2026-11-01")
+    next_day = collect_news.collect(timedelta(hours=24), (now + timedelta(days=1)).strftime("%Y-%m-%d"))
     assert next_day["items"][0]["new"] is False
