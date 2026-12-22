@@ -10,16 +10,18 @@ import re
 import sqlite3
 import sys
 from collections import Counter
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from pipeline.collect_cve import to_output
+from pipeline.collect_news import cluster
 from pipeline.collectors.nvd import InvalidApiKey
-from pipeline.common import ENV_PATH, OUTPUT_DIR, load_toml, read_json, save_env
+from pipeline.common import ENV_PATH, OUTPUT_DIR, load_toml, now_kst, read_json, save_env
 from pipeline.scoring import TIER_ORDER, sort_key
 from pipeline.web import webhook
-from pipeline.web.sync import INTERVALS, NEWS_PATH, baseline_start, rule_for, update_watch
+from pipeline.web.sync import INTERVALS, baseline_start, rule_for, update_watch
 
 STATIC_DIR = Path(__file__).parent / "static"
 NEWS_DIR = OUTPUT_DIR / "news"
@@ -28,6 +30,8 @@ STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/chevron.svg": ("chevron.svg", "image/svg+xml"), "/fonts/pretendard.woff2": ("fonts/pretendard.woff2", "font/woff2")}
 MAX_BODY = 64 * 1024
 PAGE_SIZE = 100
+NEWS_LATEST = timedelta(hours=48)
+NEWS_LIMIT = 300          # 전체 기간을 볼 때 한 번에 보여주는 기사 수
 NAME_RE = re.compile(r"[0-9a-z가-힣][0-9a-z가-힣 ._+\-]{1,59}")
 VERSION_RE = re.compile(r"(\d[0-9A-Za-z.\-+_]{0,39})?")
 CPE_RE = re.compile(r"[^\s:]{1,80}:[^\s:]{1,80}")
@@ -277,13 +281,31 @@ class Api:
     # --- 뉴스
 
     def news(self, query, body):
-        dates = sorted((p.stem for p in NEWS_DIR.glob("*.json") if DATE_RE.fullmatch(p.stem)), reverse=True)
-        date = query.get("date") or "latest"
-        if date != "latest" and date not in dates:
+        """날짜별(YYYY-MM-DD), 최신(latest), 전체 기간(all) 뉴스. 하루 이틀 치는 비슷한 기사를 묶어 보여준다."""
+        date, region, text = query.get("date") or "latest", query.get("region", ""), query.get("q", "").strip()
+        reports = {p.stem for p in NEWS_DIR.glob("*.json") if DATE_RE.fullmatch(p.stem)}  # /secnews 로 만든 날
+        dates = sorted(reports | set(self.store.news_days()), reverse=True)
+        if date not in ("latest", "all", *dates):
             raise ApiError(404, "그 날짜의 뉴스가 없습니다.")
-        digest = NEWS_DIR / f"{date}-digest.md"
-        return {"dates": dates, "date": date, "news": read_json(NEWS_PATH if date == "latest" else NEWS_DIR / f"{date}.json"),
-                "digest": digest.read_text(encoding="utf-8") if date != "latest" and digest.exists() else None}
+        find = {"region": region, "text": text}
+        if date == "all":
+            found = self.store.news(**find, limit=NEWS_LIMIT)
+            # 묶는 규칙은 며칠 치에 맞춰져 있다. 긴 기간에 쓰면 상관없는 기사까지 한 묶음이 되어 가려진다.
+            items = [{**i, "also": [], "coverage": 1} for i in found]
+        else:
+            found = self.store.news(**find, **({"since": (now_kst() - NEWS_LATEST).isoformat()} if date == "latest" else {"day": date}))
+            items = sorted(cluster(found), key=lambda c: -c["coverage"])   # 여러 매체가 다룬 소식부터, 같으면 최신순
+        digest = None
+        if date in reports:
+            path = NEWS_DIR / f"{date}-digest.md"
+            digest = path.read_text(encoding="utf-8") if path.exists() else None
+            saved = [c for c in read_json(NEWS_DIR / f"{date}.json")["items"] if (not region or c["region"] == region)
+                     and text.lower() in " ".join([c["title"], c["summary"], *(a["title"] for a in c["also"])]).lower()]
+            if sum(1 + len(c["also"]) for c in saved) > len(found):   # 웹을 켜 두지 않았던 날은 /secnews 쪽이 더 온전하다
+                items = saved
+        return {"dates": dates, "date": date, "items": items, "digest": digest, "ready": bool(dates),
+                "limited": date == "all" and len(found) == NEWS_LIMIT,
+                "failed": json.loads(self.store.get_setting("news_failed", "[]"))}
 
 
 ROUTES = [(m, re.compile(p), name) for m, p, name in (

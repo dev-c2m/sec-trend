@@ -661,31 +661,44 @@ function keySection() {
 let news = { date: "latest", region: "", q: "", raw: false };
 
 async function newsView() {
-  const data = await api("GET", `/api/news?date=${news.date}`);
-  if (route() !== "news") return;
-  const body = h("div", {});
-  const showDigest = () => data.digest && !news.raw;
-  const paint = () => {
-    const digest = showDigest();
-    searchBox.hidden = region.hidden = digest;
-    if (digest) return body.replaceChildren(h("article", { class: "digest" }, markdown(data.digest)));
-    if (!data.news) return body.replaceChildren(h("p", { class: "empty" }, state?.sync.news_error ? `뉴스를 받지 못했습니다: ${state.sync.news_error}` : "뉴스를 받고 있습니다. 잠시 뒤 다시 열어 주세요."));
-    const q = news.q.toLowerCase();
-    const items = data.news.items.filter((n) => (!news.region || n.region === news.region) && (!q || `${n.title} ${n.summary}`.toLowerCase().includes(q)));
-    body.replaceChildren(items.length ? h("div", {}, items.map(story)) : h("p", { class: "empty" }, "조건에 맞는 기사가 없습니다."));
+  let data, seq = 0, timer;
+  const body = h("div", {}), failed = h("p", { class: "small muted intro" });
+  const load = async () => {
+    const mine = ++seq, got = await api("GET", `/api/news?${new URLSearchParams({ date: news.date, region: news.region, q: news.q })}`);
+    if (mine !== seq || route() !== "news") return false;   // 더 늦게 보낸 요청이 있으면 버린다
+    data = got;
+    return true;
   };
-  const dates = [["latest", "최신 (48시간)"], ...data.dates.map((d) => [d, d])];
-  const date = h("select", { "aria-label": "날짜", onchange: (e) => { news.date = e.target.value; newsView().catch((err) => toast(err.message, true)); } },
-    options(dates, news.date));
-  const region = h("select", { "aria-label": "지역", onchange: (e) => { news.region = e.target.value; paint(); } }, options({ "": "국내·해외", 국내: "국내", 해외: "해외" }, news.region));
-  const search = h("input", { type: "search", placeholder: "기사에서 찾기", "aria-label": "기사 검색", value: news.q, oninput: (e) => { news.q = e.target.value; paint(); } });
+  const reload = () => load().then((ok) => ok && paint()).catch((e) => toast(e.message, true));
+
+  const date = h("select", { "aria-label": "날짜", onchange: (e) => { news.date = e.target.value; reload(); } });
+  const region = h("select", { "aria-label": "지역", onchange: (e) => { news.region = e.target.value; reload(); } }, options({ "": "국내·해외", 국내: "국내", 해외: "해외" }, news.region));
+  const search = h("input", { type: "search", placeholder: "제목과 요약에서 찾기", "aria-label": "기사 검색", value: news.q, oninput: (e) => {
+    news.q = e.target.value;
+    clearTimeout(timer);
+    timer = setTimeout(reload, 200);
+  } });
   const searchBox = h("div", { class: "search" }, icon("search"), search);
-  const toggle = data.digest ? h("button", { type: "button", onclick: (e) => { news.raw = !news.raw; e.target.textContent = news.raw ? "정리본 보기" : "전체 기사 보기"; paint(); } },
-    news.raw ? "정리본 보기" : "전체 기사 보기") : "";
-  const failed = (data.news?.sources || []).filter((s) => s.error).map((s) => s.name);
+  const toggle = h("button", { type: "button", onclick: () => { news.raw = !news.raw; paint(); } });
+
+  const paint = () => {
+    const digest = data.digest && !news.raw;
+    searchBox.hidden = region.hidden = Boolean(digest);
+    toggle.hidden = !data.digest;
+    toggle.textContent = digest ? "전체 기사 보기" : "정리본 보기";
+    failed.hidden = !data.failed.length || news.date !== "latest";
+    failed.textContent = `받지 못한 매체: ${data.failed.join(", ")}`;
+    if (digest) return body.replaceChildren(h("article", { class: "digest" }, markdown(data.digest)));
+    if (data.items.length) return body.replaceChildren(h("div", {}, data.items.map(story)), data.limited ? h("p", { class: "empty" }, "최근 기사 300건까지만 보여줍니다. 검색하거나 날짜를 골라 주세요.") : "");
+    body.replaceChildren(h("p", { class: "empty" }, data.ready ? "조건에 맞는 기사가 없습니다."
+      : state?.sync.news_error ? `뉴스를 받지 못했습니다: ${state.sync.news_error}` : "뉴스를 받고 있습니다. 잠시 뒤 다시 열어 주세요."));
+  };
+
+  if (!await load()) return;
+  date.append(...options([["latest", "최신 (48시간)"], ["all", "전체 기간"], ...data.dates.map((d) => [d, d])], news.date));
   view.replaceChildren(h("div", { class: "page" }, h("div", {}, h("h1", {}, "보안 뉴스"),
-    h("div", { class: "newsbar" }, date, region, searchBox, toggle),
-    failed.length ? h("p", { class: "small muted intro" }, `받지 못한 매체: ${failed.join(", ")}`) : "", body)));
+    h("p", { class: "intro" }, "받은 기사를 90일 동안 보관합니다. 프로그램을 오래 꺼 두면 그동안의 기사 일부는 빠질 수 있습니다."),
+    h("div", { class: "newsbar" }, date, region, searchBox, toggle), failed, body)));
   paint();
 }
 
