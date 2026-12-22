@@ -10,12 +10,12 @@ import time
 from datetime import datetime, timedelta
 
 from pipeline.collect_cve import attach_display_pocs, enrich_and_rank, to_output
-from pipeline.collect_news import collect as collect_news
+from pipeline.collect_news import enabled_sources, fetch_all
 from pipeline.collectors import nvd
 from pipeline.collectors.epss import load_epss
 from pipeline.collectors.kev import load_kev
 from pipeline.collectors.poc import find_pocs
-from pipeline.common import OUTPUT_DIR, load_toml, now_kst, today_str, write_json
+from pipeline.common import load_toml, now_kst
 from pipeline.matching import match_reason, module_rule, version_affected
 from pipeline.scoring import TIER_ORDER
 from pipeline.web import webhook
@@ -24,8 +24,7 @@ from pipeline.web.store import Store, now_iso
 BASELINE_DAYS = 365
 OVERLAP = timedelta(days=1)     # NVD 반영이 늦은 것을 놓치지 않도록 겹쳐서 조회한다
 POC_LIMIT = 150                 # 확인 한 번에 모듈마다 PoC 를 찾아보는 CVE 수
-NEWS_WINDOW = timedelta(hours=48)
-NEWS_PATH = OUTPUT_DIR / "web" / "news-latest.json"
+NEWS_KEEP_DAYS = 90
 INTERVALS = (120, 180, 360, 720, 1440)      # 분. NVD 가 자동 요청을 2시간에 한 번 이하로 권장한다
 POC_RECHECK = timedelta(hours=5, minutes=30)  # PoC 모음이 6시간마다 갱신된다. 실행 시각이 조금 흔들려도 건너뛰지 않게 여유를 둔다
 
@@ -230,7 +229,7 @@ class Worker:
         last = store.get_setting("last_finished") or None
         # 켜지면 바로 확인한다. 다만 껐다 켤 때마다 요청이 몰리지 않게, 주기가 안 됐으면 못 끝낸 모듈만 확인한다.
         left = timedelta(minutes=self.interval_min()) - min(_elapsed(last, now_kst()), timedelta(days=1))
-        self._all = left <= timedelta(0)
+        self._all = left <= timedelta(0) or not store.news_days()
         self._requested: set[int] = {w["id"] for w in store.watches() if not w["last_synced"] or w["error"]}
         self._next = time.monotonic() + max(0.0, left.total_seconds())
         self.status = {"running": False, "current": None, "last_finished": last,
@@ -310,9 +309,12 @@ class Worker:
 
     def _news(self) -> None:
         try:
-            # /secnews 가 쓰는 output/news/ 는 건드리지 않고 따로 저장한다.
-            write_json(NEWS_PATH, collect_news(NEWS_WINDOW, today_str(), track_seen=False))
-            self.status["news_error"] = None
+            # RSS 에 남아 있는 것을 모두 쌓는다. 꺼져 있던 동안 나온 기사도 이때 채워진다.
+            items, sources = fetch_all(enabled_sources())
+            self.store.save_news(items, NEWS_KEEP_DAYS)
+            failed = [s["name"] for s in sources if s["error"]]
+            self.store.set_setting("news_failed", json.dumps(failed, ensure_ascii=False))
+            self.status["news_error"] = None if items else "모든 매체에 연결하지 못했습니다"
         except Exception as e:
             self.status["news_error"] = f"{type(e).__name__}: {e}"
             print(f"[web] 뉴스 수집 실패: {self.status['news_error']}")

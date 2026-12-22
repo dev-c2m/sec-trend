@@ -180,10 +180,12 @@ def fetch_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
     return items, status
 
 
-def collect(since: timedelta, date: str, *, track_seen: bool = True) -> dict:
-    """track_seen=False 면 seen_ids.json 을 건드리지 않는다. 웹이 수시로 수집해도 /secnews new 결과가 바뀌지 않게 한다."""
-    sources = [s for s in load_toml("sources.toml")["sources"] if s.get("enabled", True)]
-    raw, status = fetch_all(sources)
+def enabled_sources() -> list[dict]:
+    return [s for s in load_toml("sources.toml")["sources"] if s.get("enabled", True)]
+
+
+def collect(since: timedelta, date: str) -> dict:
+    raw, status = fetch_all(enabled_sources())
 
     cutoff = now_kst() - since
     in_window = [i for i in raw if i["published"] is None or i["published"] >= cutoff.isoformat()]
@@ -198,9 +200,8 @@ def collect(since: timedelta, date: str, *, track_seen: bool = True) -> dict:
         # 처음 본 날짜가 오늘이면 새 기사로 본다. 같은 날 여러 번 돌려도(스케줄러 + 수동) 새 기사가 사라지지 않는다.
         first_seen = seen.setdefault(c["id"], date)
         c["new"] = first_seen >= date
-    if track_seen:
-        keep_after = (now_kst() - timedelta(days=SEEN_KEEP_DAYS)).strftime("%Y-%m-%d")
-        write_json(SEEN_PATH, {k: v for k, v in seen.items() if v >= keep_after})
+    keep_after = (now_kst() - timedelta(days=SEEN_KEEP_DAYS)).strftime("%Y-%m-%d")
+    write_json(SEEN_PATH, {k: v for k, v in seen.items() if v >= keep_after})
 
     clusters.sort(key=lambda c: (c["coverage"], c["published"] or ""), reverse=True)
     return {

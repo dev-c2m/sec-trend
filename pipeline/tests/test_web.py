@@ -8,9 +8,9 @@ from http.client import HTTPConnection
 import pytest
 
 from pipeline.collectors.nvd import CPE_URL, InvalidApiKey, NvdClient
-from pipeline.common import load_env, now_kst, save_env
+from pipeline.common import load_env, now_kst, save_env, write_json
 from pipeline.tests.test_cve import CFG, raw_cve
-from pipeline.web import sync, webhook
+from pipeline.web import server, sync, webhook
 from pipeline.web.server import STATIC, Api, ApiError, custom_rule, group_cpes, make_server
 from pipeline.web.store import Store
 
@@ -196,6 +196,7 @@ def test_restart_waits_for_interval_but_resumes_unfinished(store):
     wid = add(store)
     fresh = sync.Worker(store, FakeClient())
     assert fresh._all and fresh.interval_min() == 120
+    store.save_news([article(1, "기사")], 90)
     store.set_setting("interval_min", "30")                 # 예전 버전에서 정한 값
     store.set_setting("last_finished", (now_kst() - timedelta(minutes=30)).isoformat(timespec="seconds"))
     again = sync.Worker(store, FakeClient())
@@ -270,6 +271,57 @@ def test_test_message_shows_every_kind_and_is_marked(store, call, monkeypatch):
         assert len(texts) == 4 and all("테스트" in t for t in texts)
         assert all(any(label in t for t in texts) for label in webhook.KIND_LABEL.values())
     assert store.alerts() == []                             # 알림 기록에는 남기지 않는다
+
+
+# ---------------------------------------------------------------- 뉴스
+
+def article(n, title, *, days=0, region="국내", summary="", published=True):
+    at = (now_kst() - timedelta(days=days)).isoformat(timespec="seconds")
+    return {"id": f"id{n}", "title": title, "url": f"https://news.example/{n}", "source": f"매체{n}", "region": region,
+            "lang": "ko", "kind": "news", "published": at if published else None, "summary": summary, "cve_ids": []}
+
+
+def test_news_accumulates_without_duplicates_and_expires(store):
+    store.save_news([article(1, "오늘 기사"), article(2, "묵은 기사", days=89), article(3, "너무 오래된 기사", days=120),
+                     article(4, "미래로 적힌 기사", days=-5), article(5, "시각 없는 기사", published=False)], 90)
+    assert {a["id"] for a in store.news()} == {"id1", "id2", "id4", "id5"}
+    assert {a["id"] for a in store.news(day=TODAY)} == {"id1", "id4", "id5"}
+    store.save_news([article(1, "고친 제목")], 90)                 # RSS 에서 빠진 기사도 남고, 같은 기사는 하나로 둔다
+    assert len(store.news()) == 4 and store.news(text="고친")[0]["id"] == "id1"
+    store.save_news([], 30)
+    assert "id2" not in {a["id"] for a in store.news()}
+
+
+def test_http_news_by_day_period_and_search(store, call, tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "NEWS_DIR", tmp_path / "news")
+    assert call("GET", "/api/news")[1]["ready"] is False
+    past = (now_kst() - timedelta(days=10)).strftime("%Y-%m-%d")
+    store.save_news([article(1, "가나다 회사 랜섬웨어 피해"), article(2, "가나다 회사 랜섬웨어 피해 확산"),
+                     article(3, "Nginx 취약점 100% 정리", days=10, region="해외")], 90)
+    latest = call("GET", "/api/news")[1]
+    assert [i["coverage"] for i in latest["items"]] == [2] and latest["dates"] == [TODAY, past]
+    assert [i["id"] for i in call("GET", f"/api/news?date={past}")[1]["items"]] == ["id3"]
+    for query, n in (("q=NGINX", 1), ("q=100%25", 1), ("q=%25", 1), ("q=_", 0), ("", 3)):   # 전체 기간은 묶지 않는다
+        assert len(call("GET", f"/api/news?date=all&{query}")[1]["items"]) == n
+    assert len(call("GET", "/api/news?date=all&region=%ED%95%B4%EC%99%B8")[1]["items"]) == 1
+    assert call("GET", "/api/news?date=2020-01-01")[0] == 404
+
+    # /secnews 로 만든 날: 정리본을 함께 주고, 웹이 받은 기사보다 많으면 그쪽을 보여준다
+    write_json(tmp_path / "news" / f"{past}.json", {"items": [{**article(n, f"기사 {n}"), "also": [], "coverage": 1} for n in range(7, 10)]})
+    (tmp_path / "news" / f"{past}-digest.md").write_text("# 정리", encoding="utf-8")
+    day = call("GET", f"/api/news?date={past}")[1]
+    assert day["digest"] == "# 정리" and [i["id"] for i in day["items"]] == ["id7", "id8", "id9"]
+
+
+def test_worker_saves_news_and_reports_failed_sources(store, monkeypatch):
+    results = [([article(1, "기사")], [{"name": "가", "count": 1, "error": None}, {"name": "나", "count": 0, "error": "x"}]),
+               ([], [{"name": "가", "count": 0, "error": "x"}])]
+    monkeypatch.setattr(sync, "fetch_all", lambda sources: results.pop(0))
+    worker = sync.Worker(store, FakeClient())
+    worker._news()
+    assert len(store.news()) == 1 and json.loads(store.get_setting("news_failed")) == ["나"] and not worker.status["news_error"]
+    worker._news()
+    assert worker.status["news_error"] and len(store.news()) == 1   # 못 받아도 쌓인 것은 남는다
 
 
 # ---------------------------------------------------------------- 제품 찾기

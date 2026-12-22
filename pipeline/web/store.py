@@ -1,8 +1,9 @@
-"""웹 화면이 쓰는 SQLite 저장소. 관심 모듈, 매칭된 CVE, 웹훅, 알림 기록을 담는다."""
+"""웹 화면이 쓰는 SQLite 저장소. 관심 모듈, 매칭된 CVE, 웹훅, 알림 기록, 뉴스를 담는다."""
 import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 
 from pipeline.common import OUTPUT_DIR, now_kst
@@ -57,6 +58,16 @@ CREATE TABLE IF NOT EXISTS deliveries (
     error      TEXT,
     PRIMARY KEY (alert_id, webhook_id)
 );
+CREATE TABLE IF NOT EXISTS news (
+    id        TEXT PRIMARY KEY,      -- 주소로 만든 값. 같은 기사를 두 번 넣지 않는다
+    day       TEXT NOT NULL,         -- 발행일(KST). 발행 시각이 없으면 처음 받은 날
+    published TEXT NOT NULL,
+    region    TEXT NOT NULL,
+    data      TEXT NOT NULL,         -- 묶기 전의 기사 하나
+    search    TEXT NOT NULL          -- 소문자로 바꾼 제목과 요약
+);
+CREATE INDEX IF NOT EXISTS news_day ON news (day);
+CREATE INDEX IF NOT EXISTS news_published ON news (published);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -202,3 +213,36 @@ class Store:
                     by_id[r["alert_id"]]["deliveries"].append(
                         {"webhook": r["name"], "status": r["status"], "error": r["error"]})
         return out
+
+    # ------------------------------------------------------------ 뉴스
+
+    def save_news(self, items: list[dict], keep_days: int) -> None:
+        """기사를 쌓고, 보관 기간이 지난 것은 지운다. 이미 있는 기사는 제목과 요약만 새것으로 바꾼다."""
+        now = now_kst()
+        first_day = (now - timedelta(days=keep_days)).strftime("%Y-%m-%d")
+        with self.tx() as db:
+            for i in items:
+                published = min(i["published"] or now_iso(), now_iso())  # 발행 시각을 미래로 적는 매체가 있다
+                if published[:10] < first_day:
+                    continue
+                db.execute("INSERT INTO news VALUES (?, ?, ?, ?, ?, ?) "
+                           "ON CONFLICT(id) DO UPDATE SET data = excluded.data, search = excluded.search",
+                           (i["id"], published[:10], published, i["region"], json.dumps(i, ensure_ascii=False),
+                            f"{i['title']} {i['summary']}".lower()))
+            db.execute("DELETE FROM news WHERE day < ?", (first_day,))
+
+    def news(self, *, day: str = "", since: str = "", region: str = "", text: str = "", limit: int = -1) -> list[dict]:
+        """조건에 맞는 기사를 최신순으로. 비워 둔 조건은 쓰지 않는다."""
+        where, args = ["1"], []
+        for clause, value in (("day = ?", day), ("published >= ?", since), ("region = ?", region),
+                              ("instr(search, ?) > 0", text.lower())):
+            if value:
+                where.append(clause)
+                args.append(value)
+        with self.tx() as db:
+            return [json.loads(r["data"]) for r in db.execute(
+                f"SELECT data FROM news WHERE {' AND '.join(where)} ORDER BY published DESC LIMIT ?", (*args, limit))]
+
+    def news_days(self) -> list[str]:
+        with self.tx() as db:
+            return [r["day"] for r in db.execute("SELECT DISTINCT day FROM news")]
