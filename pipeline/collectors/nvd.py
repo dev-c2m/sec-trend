@@ -9,24 +9,31 @@ import gzip
 import hashlib
 import json
 import os
+import threading
 import time
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pipeline.common import OUTPUT_DIR, http_get_json
 
 BASE_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+CPE_URL = "https://services.nvd.nist.gov/rest/json/cpes/2.0"
 MAX_RANGE = timedelta(days=119)
 PAGE_SIZE = 2000
 CACHE_DIR = OUTPUT_DIR / "cache" / "nvd"
 CACHE_TTL = timedelta(hours=6)
 
 
+class InvalidApiKey(Exception):
+    def __init__(self):
+        super().__init__("NVD API 키가 올바르지 않습니다.")
+
+
 class NvdClient:
     def __init__(self, api_key: str | None = None, fetch=http_get_json, sleep=time.sleep,
                  cache_dir: Path | None = CACHE_DIR, cache_ttl: timedelta = CACHE_TTL):
-        self.api_key = api_key if api_key is not None else os.environ.get("NVD_API_KEY", "")
-        self.delay = 0.7 if self.api_key else 6.5
+        self.set_api_key(api_key if api_key is not None else os.environ.get("NVD_API_KEY", ""))
         self._fetch = fetch
         self._sleep = sleep
         self._last_call = 0.0
@@ -34,24 +41,50 @@ class NvdClient:
         self.cache_hits = 0
         self.cache_dir = cache_dir
         self.cache_ttl = cache_ttl
+        self._lock = threading.Lock()  # 웹에서 여러 스레드가 함께 써도 요청 간격을 지킨다
         if cache_dir:
             _prune(cache_dir, cache_ttl)
 
-    def _get(self, params: dict) -> dict:
-        cached = self._cache_read(params)
+    def set_api_key(self, key: str) -> None:
+        """다음 요청부터 바로 쓴다."""
+        self.api_key = key
+        self.delay = 0.7 if key else 6.5
+
+    def check_api_key(self, key: str) -> None:
+        """키로 한 번 조회해 본다. 잘못된 키면 InvalidApiKey, 확인하지 못했으면 다른 예외가 난다."""
+        self._request(BASE_URL, {"cveId": "CVE-2021-44228"}, key, timeout=20, retries=0)
+
+    def _request(self, url: str, params: dict, key: str, **kwargs) -> dict:
+        try:
+            return self._fetch(url, params=params, headers={"apiKey": key} if key else None, **kwargs)
+        except urllib.error.HTTPError as e:
+            # NVD 는 잘못된 키에 401 이 아니라 404 와 "message: Invalid apiKey." 헤더로 답한다.
+            if key and "apikey" in ((e.headers and e.headers.get("message")) or "").lower():
+                raise InvalidApiKey() from e
+            raise
+
+    def _get(self, params: dict, url: str = BASE_URL) -> dict:
+        with self._lock:
+            return self._get_locked(params, url)
+
+    def _get_locked(self, params: dict, url: str) -> dict:
+        # 변경분(lastMod) 조회는 방금 바뀐 것을 보려는 것이라 캐시하지 않는다.
+        cacheable = "lastModStartDate" not in params
+        key = params if url == BASE_URL else {**params, "_url": url}
+        cached = self._cache_read(key) if cacheable else None
         if cached is not None:
             self.cache_hits += 1
             return cached
         wait = self._last_call + self.delay - time.monotonic()
         if self.requests and wait > 0:
             self._sleep(wait)
-        headers = {"apiKey": self.api_key} if self.api_key else None
         try:
-            data = self._fetch(BASE_URL, params=params, headers=headers, timeout=120)
+            data = self._request(url, params, self.api_key, timeout=120)
         finally:
             self._last_call = time.monotonic()
             self.requests += 1
-        self._cache_write(params, data)
+        if cacheable:
+            self._cache_write(key, data)
         return data
 
     def _cache_path(self, params: dict) -> Path:
@@ -85,7 +118,7 @@ class NvdClient:
                 return out
 
     def search(self, start: datetime, end: datetime, *, date_field: str = "pub", **params) -> list[dict]:
-        """기간을 120일 단위로 나눠 조회한다. date_field: 'pub'(발행일) 또는 'kev'(KEV 등재일).
+        """기간을 120일 단위로 나눠 조회한다. date_field: 'pub'(발행일), 'kev'(KEV 등재일), 'lastMod'(수정일).
 
         캐시 키가 실행 시각마다 달라지지 않도록 시작은 그날 00:00, 끝은 그날 23:59:59.999(UTC)로 맞춘다.
         """
@@ -99,6 +132,18 @@ class NvdClient:
                 out[cve["id"]] = cve
             cur = nxt
         return list(out.values())
+
+
+    def search_cpes(self, keyword: str) -> list[tuple[str, str]]:
+        """NVD 제품 사전에서 keyword 가 나오는 (vendor, product) 목록. 버전마다 한 줄이라 중복이 많다."""
+        data = self._get({"keywordSearch": keyword, "resultsPerPage": PAGE_SIZE, "startIndex": 0}, CPE_URL)
+        out = []
+        for p in data.get("products", []):
+            cpe = p.get("cpe", {})
+            parts = cpe.get("cpeName", "").split(":")
+            if len(parts) > 4 and not cpe.get("deprecated"):
+                out.append((parts[3], parts[4]))
+        return out
 
 
 def _fmt(dt: datetime) -> str:

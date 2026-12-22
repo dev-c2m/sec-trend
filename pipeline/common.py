@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT / "config"
 OUTPUT_DIR = ROOT / "output"
+ENV_PATH = ROOT / ".env"
 
 # Windows 에는 tzdata 가 없을 수 있어 zoneinfo 대신 고정 오프셋을 쓴다.
 KST = timezone(timedelta(hours=9), "KST")
@@ -73,6 +74,14 @@ def http_get_json(url: str, **kwargs) -> dict:
     return json.loads(http_get(url, **kwargs).decode("utf-8"))
 
 
+def http_post_json(url: str, payload: dict, *, timeout: int = 15) -> None:
+    """JSON 을 POST 한다. 2xx 가 아니면 예외를 올린다. 재시도는 호출한 쪽에서 한다."""
+    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), method="POST",
+                                 headers={"User-Agent": USER_AGENT, "Content-Type": "application/json; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+
+
 def write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -84,16 +93,29 @@ def read_json(path: Path, default=None):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def load_env(path: Path = ROOT / ".env") -> None:
+def load_env(path: Path = ENV_PATH) -> None:
     """프로젝트 루트 .env 의 KEY=VALUE 를 환경변수로 읽는다. 이미 설정된 환경변수가 우선한다."""
     if not path.exists():
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():  # 메모장이 BOM 을 붙여 저장하기도 한다
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
         os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def save_env(name: str, value: str, path: Path = ENV_PATH) -> None:
+    """.env 에서 name 줄만 바꾸고 나머지는 그대로 둔다. 비밀값이라 POSIX 에서는 본인만 읽게 한다."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
+    is_target = [line.split("=", 1)[0].strip() == name and "=" in line for line in lines]
+    at = is_target.index(True) if True in is_target else len(lines)
+    kept = [line for line, hit in zip(lines, is_target) if not hit]
+    kept.insert(at, f"{name}={value}")
+    path.touch(mode=0o600)
+    if os.name == "posix":
+        path.chmod(0o600)
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
 
 def utf8_stdout() -> None:

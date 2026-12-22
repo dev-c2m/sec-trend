@@ -14,6 +14,12 @@ keyword = "nginx"
 cpes = ["f5:nginx", "nginx:nginx", "f5:nginx_open_source"]
 products = ["nginx", "nginx open source"]
 
+[modules.modsecurity]
+keyword = "modsecurity"
+cpes = ["owasp:modsecurity", "trustwave:modsecurity", "modsecurity:modsecurity", "f5:nginx_modsecurity_waf",
+        "owasp:owasp_modsecurity_core_rule_set", "modsecurity:owasp_modsecurity_core_rule_set", "owasp:coreruleset"]
+products = ["modsecurity", "modsecurity core rule set"]
+
 [modules.php]
 keyword = "php"
 cpes = ["php:php"]
