@@ -285,14 +285,15 @@ fieldset p { margin-top: 6px; }
 /* 키보드로 연 것은 기다리게 하지 않는다 */
 dialog[data-instant], dialog[data-instant]::backdrop { transition-duration: 0ms !important; }
 
-#toasts { position: fixed; right: 20px; bottom: 20px; z-index: 5; display: grid; gap: 8px; justify-items: end; pointer-events: none; }
+/* 옆 메뉴(232px)를 뺀 내용 영역의 가운데 위. 위에서 내려왔다가 위로 사라진다 */
+#toasts { position: fixed; top: 16px; left: 232px; right: 0; z-index: 5; display: grid; gap: 8px; justify-items: center; pointer-events: none; }
 .toast {
-  max-width: min(380px, calc(100vw - 32px)); padding: 11px 15px; border-radius: 10px; background: var(--raised); box-shadow: var(--shadow); font-weight: 520;
+  max-width: min(440px, calc(100% - 32px)); padding: 11px 16px; border-radius: 10px; background: var(--primary); color: var(--on-primary); box-shadow: var(--shadow); font-weight: 560;
   transition: opacity 400ms ease, transform 400ms ease;
 }
-.toast.bad { color: var(--s); }
-.toast.out { opacity: 0; transform: translateY(8px); transition-duration: 180ms; }
-@starting-style { .toast { opacity: 0; transform: translateY(100%); } }
+.toast.bad { background: var(--s-bg); color: var(--s-ink); }
+.toast.out { opacity: 0; transform: translateY(-8px); transition-duration: 180ms; }
+@starting-style { .toast { opacity: 0; transform: translateY(-100%); } }
 
 /* ---------------------------------------------------------------- 마우스가 있을 때만 */
 @media (hover: hover) and (pointer: fine) {
